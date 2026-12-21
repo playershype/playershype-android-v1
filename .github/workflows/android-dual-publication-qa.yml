@@ -23,8 +23,11 @@ jobs:
           chmod +x "$SRC_DIR/gradlew"
           python3 scripts/apply_theme.py "$SRC_DIR"
           python3 scripts/apply_sync.py "$SRC_DIR"
-          python3 scripts/apply_security.py "$SRC_DIR"
           cmp android-sync/java/PublishedConfig.java "$SRC_DIR/shared/src/main/java/com/playershype/shared/PublishedConfig.java"
+          cmp android-sync/tests/PublishedSnapshotTest.java "$SRC_DIR/shared/src/test/java/com/playershype/shared/PublishedSnapshotTest.java"
+          python3 scripts/apply_security.py "$SRC_DIR"
+          grep -q 'validatePublicationLineage(c.getJSONObject' "$SRC_DIR/shared/src/main/java/com/playershype/shared/PublishedConfig.java"
+          grep -q 'JsonBounds.object' "$SRC_DIR/shared/src/main/java/com/playershype/shared/PublishedConfig.java"
           cmp android-sync/tests/PublishedSnapshotTest.java "$SRC_DIR/shared/src/test/java/com/playershype/shared/PublishedSnapshotTest.java"
       - uses: actions/setup-java@v4
         with:
