@@ -61,18 +61,26 @@ async function pack(config){
  html=html.replace('</head>','<script id="phPublishedConfig" type="application/json">'+JSON.stringify(envelope).replace(/</g,'\\u003c')+'</script></head>');
  return {config:json,html,revision:config.revision,sha256};
 }
-async function publish(target='both',cards,tracks,explicit){
- if(busy)throw Error('Ya hay una publicación en curso');busy=true;let transfer;
+async function publish(target='both',cards,tracks,explicit,onProgress){
+ if(busy)throw Error('Ya hay una publicación en curso');busy=true;let transfer,phase='Preparando datos';
+ const progress=(label)=>{phase=label;try{if(typeof onProgress==='function')onProgress(label)}catch{}};
  try{
+  progress('Preparando datos');
   if(!window.HypeAndroid)throw Error('Publicar requiere el Admin APK');
-  const c=await snapshot(cards,tracks,explicit),bundle=await pack(c),payload={...bundle,baseHash,target};const blob=new Blob([JSON.stringify(payload)],{type:'application/json'});
+  const c=await snapshot(cards,tracks,explicit);
+  progress('Comprimiendo y verificando el paquete');
+  const bundle=await pack(c),payload={...bundle,baseHash,target};const blob=new Blob([JSON.stringify(payload)],{type:'application/json'});
+  const total=Math.ceil(blob.size/196608);
+  progress('Abriendo transferencia · '+(blob.size/1048576).toFixed(1)+' MiB');
   transfer=await HypeAndroid.request('publishBegin',{size:blob.size,mime:'application/json',target});
-  for(let start=0;start<blob.size;start+=196608){const bytes=new Uint8Array(await blob.slice(start,start+196608).arrayBuffer());let binary='';for(let i=0;i<bytes.length;i+=8192)binary+=String.fromCharCode(...bytes.subarray(i,i+8192));await HypeAndroid.request('publishChunk',{transfer,data:btoa(binary)})}
+  for(let start=0;start<blob.size;start+=196608){const n=Math.floor(start/196608)+1;progress('Transfiriendo al Admin · '+n+'/'+total);const bytes=new Uint8Array(await blob.slice(start,start+196608).arrayBuffer());let binary='';for(let i=0;i<bytes.length;i+=8192)binary+=String.fromCharCode(...bytes.subarray(i,i+8192));await HypeAndroid.request('publishChunk',{transfer,data:btoa(binary)})}
+  progress('Publicando y verificando en GitHub');
   const result=JSON.parse(await HypeAndroid.request('publishFinish',{transfer,message:'Publish '+target+' · '+bundle.revision}));
   if(!result.ok||result.revision!==bundle.revision||result.verified!==true)throw Error('La publicación no quedó verificada');
+  progress('Commit verificado · guardando copia local');
   if(target!=='app'){baseHash=bundle.sha256;await storage('base',c);localStorage.setItem(BASE_KEY,JSON.stringify({hash:baseHash}));await saveDraft(c)}
   return result;
- }catch(e){if(transfer)HypeAndroid.request('publishAbort',{transfer}).catch(()=>{});throw e}finally{busy=false}
+ }catch(e){if(transfer)HypeAndroid.request('publishAbort',{transfer}).catch(()=>{});const advice=phase==='Publicando y verificando en GitHub'||phase==='Commit verificado · guardando copia local'?' · Comprueba GitHub antes de reintentar.':'';throw Error(phase+': '+(e?.message||'Error desconocido')+advice)}finally{busy=false}
 }
 window.PHSync=Object.freeze({remote,initial,snapshot,pack,publish,digest,draft,saveDraft});
 // Preserve import, backup and original analysis tools while routing their publish actions.
