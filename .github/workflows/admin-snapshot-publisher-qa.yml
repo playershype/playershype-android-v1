@@ -3,6 +3,7 @@ on:
   pull_request:
     paths:
       - scripts/apply_sync.py
+      - scripts/extend_public_projection.py
       - scripts/patch_admin_workspace_scope.py
       - scripts/test_admin_workspace_scope.py
       - .github/workflows/admin-snapshot-publisher-qa.yml
@@ -10,6 +11,7 @@ on:
     branches: [main]
     paths:
       - scripts/apply_sync.py
+      - scripts/extend_public_projection.py
       - scripts/patch_admin_workspace_scope.py
       - scripts/test_admin_workspace_scope.py
 jobs:

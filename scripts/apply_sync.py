@@ -2,6 +2,7 @@
 from pathlib import Path
 import argparse,re,json,shutil
 from patch_admin_workspace_scope import patch_admin_workspace_scope
+from extend_public_projection import extend_public_projection
 from apply_branding import apply_native
 from apply_mobile_fit import public as fit_public, native as fit_native
 from apply_results import native as apply_results
@@ -106,12 +107,7 @@ def main():
  # Admin's public config can exceed 6 MB because it retains archived race days.
  # Keep the new public role alias and validation profile through the explicit exporter.
  projection=r/'core-contract/public-projection.json';contract_data=json.loads(projection.read_text())
- fields=contract_data['fields']
- for name in ['publicationProfile']:
-  if name not in fields['cards[].event']:fields['cards[].event'].append(name)
- qpath='cards[].races[].quickHits'
- if 'huevazo' not in fields[qpath]:fields[qpath].append('huevazo')
- fields[qpath+'.huevazo']=fields[qpath+'.longshot'][:]
+ extend_public_projection(contract_data)
  projection.write_text(json.dumps(contract_data,ensure_ascii=True,indent=2))
  shutil.copy(projection,assets/'public-projection.json')
  contract=r/'app-admin/src/main/assets/config-contract.js';patch(contract,'6*1024*1024','24*1024*1024')

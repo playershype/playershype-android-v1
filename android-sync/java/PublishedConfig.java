@@ -13,7 +13,45 @@ public final class PublishedConfig {
  private static final Pattern EXECUTABLE=Pattern.compile("<\\s*/?\\s*(script|iframe|object)\\b|javascript:",Pattern.CASE_INSENSITIVE);
  public static JSONObject validate(JSONObject c)throws Exception{
   if(c.optInt("schemaVersion")!=2||c.optJSONObject("home")==null||c.optJSONArray("tracks")==null||c.optJSONObject("raceDays")==null||c.optJSONObject("hypepredict")==null||c.optString("revision").isEmpty())throw new IOException("Configuración V2 incompleta");
-  inspect(c,0);return c;
+  inspect(c,0);validatePublicationLineage(c.getJSONObject("hypepredict"));return c;
+ }
+ private static final String STRICT_PROFILE="hypepredict-v2-15equal-ordinal-v1";
+ private static String optionalText(JSONObject object,String key,String pattern)throws IOException{
+  if(!object.has(key)||object.isNull(key)||"".equals(object.opt(key)))return "";
+  Object value=object.opt(key);
+  if(!(value instanceof String)||!((String)value).matches(pattern))throw new IOException("Metadato público inválido: "+key);
+  return (String)value;
+ }
+ private static void validatePublicationLineage(JSONObject hp)throws Exception{
+  JSONObject analyses=hp.optJSONObject("analyses");if(analyses==null)return;
+  for(Iterator<String> it=analyses.keys();it.hasNext();){
+   JSONObject a=analyses.optJSONObject(it.next());if(a==null)continue;
+   String profile=optionalText(a,"publicationProfile","(?i)[a-z0-9-]{1,96}");
+   String engine=optionalText(a,"engineVersion","V[0-9]+(?:\\.[0-9]+)*(?:-[A-Z0-9]+)?");
+   optionalText(a,"sourceHash","(?i)[0-9a-f]{64}");
+   boolean strict=STRICT_PROFILE.equals(profile);
+   if((strict&&!engine.isEmpty()&&!"V2.0".equals(engine))||("V2.0".equals(engine)&&!strict))throw new IOException("Perfil y engineVersion distintos");
+   if(!strict)continue; // Legacy snapshots have no newly asserted methodology.
+   if(!Boolean.TRUE.equals(a.opt("preRaceFrozen")))throw new IOException("Falta indicador preRaceFrozen");
+   JSONArray horses=a.optJSONArray("horses"),board=a.optJSONArray("hypeBoard");
+   if(horses==null||board==null||horses.length()<4||horses.length()!=board.length())throw new IOException("HypeBoard incompleto");
+   Map<String,JSONObject> byNumber=new HashMap<>();Set<String> seen=new HashSet<>();
+   String[] roles={"Select","Contendiente","Tapada","Huevazo"},keys={"select","rival","sleeper","huevazo"};
+   JSONObject q=a.optJSONObject("quickHits");double previous=Double.POSITIVE_INFINITY;
+   for(int i=0;i<horses.length();i++){
+    JSONObject h=horses.getJSONObject(i);String n=h.optString("programNumber");
+    if(!n.matches("[0-9]+[A-Za-z]?")||byNumber.put(n,h)!=null)throw new IOException("Ejemplar duplicado o inválido");
+   }
+   for(int i=0;i<board.length();i++){
+    JSONObject b=board.getJSONObject(i);String n=b.optString("programNumber");JSONObject h=byNumber.get(n);
+    if(h==null||!seen.add(n)||b.optInt("rank")!=i+1||!n.equals(horses.getJSONObject(i).optString("programNumber")))throw new IOException("HypeBoard duplicado, ajeno o fuera de orden");
+    Object raw=h.opt("hypeScore"),boardScore=b.opt("hypeScore");if(!(raw instanceof Number)||!(boardScore instanceof Number))throw new IOException("HypeScore inválido");
+    double score=((Number)raw).doubleValue();
+    if(Double.isNaN(score)||Double.isInfinite(score)||score<0||score>10||Math.abs(score*10-Math.round(score*10))>1e-8||score!=((Number)boardScore).doubleValue()||score>previous)throw new IOException("HypeScore inválido");
+    previous=score;
+    if(i<4){JSONObject hit=q==null?null:q.optJSONObject(keys[i]);if(!roles[i].equals(h.optString("role"))||hit==null||!n.equals(hit.optString("programNumber")))throw new IOException("Roles ordinales incompatibles");}
+   }
+  }
  }
  private static void inspect(Object v,int depth)throws Exception{
   if(depth>28)throw new IOException("Configuración demasiado profunda");
