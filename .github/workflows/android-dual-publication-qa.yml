@@ -1,0 +1,118 @@
+name: Android native and dual-publication QA (no deploy)
+on:
+  pull_request:
+    paths:
+      - 'android-sync/**'
+      - 'scripts/apply_sync.py'
+      - 'scripts/extend_public_projection.py'
+      - '.github/workflows/android-dual-publication-qa.yml'
+permissions:
+  contents: read
+jobs:
+  native-unit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      SRC_DIR: .native-qa/PlayersHype-Ecosystem-V1.3.1-RC
+    steps:
+      - uses: actions/checkout@v4
+      - name: Expand exact retained source and apply release overlays
+        run: |
+          mkdir -p .native-qa
+          unzip -q PlayersHype-Ecosystem-V1.3.1-RC-SOURCE.zip -d .native-qa
+          chmod +x "$SRC_DIR/gradlew"
+          python3 scripts/apply_theme.py "$SRC_DIR"
+          python3 scripts/apply_sync.py "$SRC_DIR"
+          python3 scripts/apply_security.py "$SRC_DIR"
+          cmp android-sync/java/PublishedConfig.java "$SRC_DIR/shared/src/main/java/com/playershype/shared/PublishedConfig.java"
+          cmp android-sync/tests/PublishedSnapshotTest.java "$SRC_DIR/shared/src/test/java/com/playershype/shared/PublishedSnapshotTest.java"
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@v3
+        with:
+          cmdline-tools-version: '13114758'
+          packages: 'platform-tools'
+          log-accepted-android-sdk-licenses: false
+      - name: Install Android API 36
+        run: sdkmanager "platforms;android-36" "build-tools;36.0.0"
+      - name: Run actual Android module native JVM unit tests
+        run: |
+          cd "$SRC_DIR"
+          ./gradlew :shared:testDebugUnitTest :app-user:testDebugUnitTest :app-user:testPreviewUnitTest :app-admin:testPreviewUnitTest --no-daemon
+      - name: Android lint (no signing or APK publication)
+        run: |
+          cd "$SRC_DIR"
+          ./gradlew :app-user:lintPreview :app-admin:lintPreview --no-daemon
+      - name: Summarize JUnit evidence
+        if: always()
+        run: |
+          python3 - <<'PY'
+          import pathlib,xml.etree.ElementTree as ET
+          files=list(pathlib.Path('.native-qa').rglob('TEST-*.xml'))
+          total=fail=err=skip=0
+          for p in files:
+              r=ET.parse(p).getroot()
+              t,f,e,s=(int(r.attrib.get(k,0)) for k in ('tests','failures','errors','skipped'))
+              total+=t;fail+=f;err+=e;skip+=s
+              if 'AtomicGitPublisherTest' in p.name or 'PublishedSnapshotTest' in p.name:
+                  print(p.name,'tests',t,'failures',f,'errors',e,'skipped',s)
+          print('JUnit total',total,'failures',fail,'errors',err,'skipped',skip)
+          assert total>0 and fail==0 and err==0
+          assert any('AtomicGitPublisherTest' in p.name for p in files)
+          assert any('PublishedSnapshotTest' in p.name for p in files)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: android-native-qa-evidence
+          path: |
+            .native-qa/**/build/test-results/**/*.xml
+            .native-qa/**/build/reports/lint-results-preview.*
+          if-no-files-found: warn
+  dual-publication:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      SRC_DIR: .dual-qa/PlayersHype-Ecosystem-V1.3.1-RC
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: pnpm/action-setup@v4
+        with:
+          version: '11.25.0'
+      - name: Prepare actual Admin, App and Dashboard overlay
+        run: |
+          mkdir -p .dual-qa
+          unzip -q PlayersHype-Ecosystem-V1.3.1-RC-SOURCE.zip -d .dual-qa
+          python3 scripts/apply_theme.py "$SRC_DIR"
+          python3 scripts/apply_sync.py "$SRC_DIR"
+          pnpm --dir "$SRC_DIR/scripts/ui-tests" install --frozen-lockfile --ignore-scripts
+      - name: UI combined publication, route isolation, cache and conflict recovery (mock transport)
+        run: |
+          node android-sync/tests/sync.test.cjs "$SRC_DIR"
+          node android-sync/tests/admin-workspace-publication.test.cjs "$SRC_DIR"
+          node android-sync/tests/publication-scope.test.cjs
+          node android-sync/tests/publication-v2-ordinal.test.cjs
+      - name: Read-only verification of checked-in dual publication snapshot
+        run: |
+          python3 - <<'PY'
+          import base64,gzip,hashlib,json,pathlib,re
+          c=pathlib.Path('docs/app/config.json').read_bytes()
+          h=pathlib.Path('docs/app/index.html').read_bytes()
+          m=re.search(rb'<script\b[^>]*\bid=["\x27]phPublishedConfig["\x27"][^>]*>(.*?)</script\s*>',h,re.I|re.S)
+          assert m,'No embedded public config in checked-in App'
+          envelope=json.loads(m.group(1))
+          data=gzip.decompress(base64.b64decode(envelope['data'],validate=True))
+          assert hashlib.sha256(data).hexdigest()==envelope['sha256']
+          assert data==c,'App and Dashboard differ at checked-in revision'
+          config=json.loads(c)
+          assert config['revision']==envelope['revision']
+          payload=json.dumps(dict(config=c.decode(),html=h.decode(),revision=envelope['revision'],sha256=envelope['sha256'],baseHash='a'*64,target='both'),ensure_ascii=False,separators=(',',':')).encode()
+          print('MATCH revision:',config['revision'],'config bytes:',len(c),'HTML bytes:',len(h),'estimated transfer bytes:',len(payload))
+          assert len(c)<=24*1024*1024 and len(payload)<=32*1024*1024
+          print('PASS checked-in App and Dashboard exact bytes, hash, revision and transfer budget; no production writes')
+          PY
