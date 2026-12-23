@@ -42,6 +42,57 @@ final class PublishController {
   private String publishTarget;
   
   private long expected, written;
+  private long attemptStarted, attemptClock;
+  private static final java.util.concurrent.atomic.AtomicBoolean reading = new java.util.concurrent.atomic.AtomicBoolean();
+  private static final String RAW = "https://raw.githubusercontent.com/playershype/playershype-android-v1/main/docs/app/";
+  private void diagnostic(String target, PublicationDiagnostics.Stage stage, String state, long started, long clock, long bytes) {
+    try { prefs.edit().putString("diagnosticV1",PublicationDiagnostics.event(target,stage,state,started,
+      android.os.SystemClock.elapsedRealtime()-clock,bytes).toString()).apply(); } catch(Exception ignored){}
+  }
+  private JSONObject diagnostics() throws Exception {
+    JSONObject last;
+    try{last=new JSONObject(prefs.getString("diagnosticV1","{}"));}catch(Exception e){last=new JSONObject();}
+    if("RUNNING".equals(last.optString("state"))&&!PublicationGate.busy())last.put("state","INTERRUPTED_CHECK_REMOTE");
+    return new JSONObject().put("lastAttempt",last).put("busy",PublicationGate.busy());
+  }
+  private byte[] readPublic(String name,int max)throws Exception {
+    if(!"config.json".equals(name)&&!"index.html".equals(name))throw new IOException("READ_BLOCKED");
+    HttpsURLConnection c=(HttpsURLConnection)new URL(RAW+name).openConnection();
+    try{
+      c.setInstanceFollowRedirects(false);c.setUseCaches(false);c.setConnectTimeout(15000);c.setReadTimeout(20000);
+      c.setRequestProperty("Cache-Control","no-cache");
+      if(c.getResponseCode()!=200)throw new IOException("READ_HTTP");
+      try(InputStream in=c.getInputStream()){return readBytes(in,max);}
+    }finally{c.disconnect();}
+  }
+  private PublicationDiagnostics.Reading readDashboard()throws Exception {
+    byte[] data=readPublic("config.json",PublishedConfig.LIMIT);
+    try{
+      JSONObject config=PublishedConfig.validate(JsonBounds.object(new String(data,StandardCharsets.UTF_8),PublishedConfig.LIMIT));
+      return new PublicationDiagnostics.Reading(config.getString("revision"),PublishedConfig.sha256(data));
+    }catch(Exception e){throw new IOException("READ_INVALID");}
+  }
+  private PublicationDiagnostics.Reading readApp()throws Exception {
+    // Same 16 MiB HTML limit as the actual native reader.
+    byte[] data=readPublic("index.html",16*1024*1024);
+    try{
+      PublishedConfig.Snapshot snap=PublishedConfig.decodeSnapshot(new String(data,StandardCharsets.UTF_8));
+      return new PublicationDiagnostics.Reading(snap.config.getString("revision"),PublishedConfig.sha256(snap.json));
+    }catch(Exception e){throw new IOException("READ_INVALID");}
+  }
+  private JSONObject readback()throws Exception {
+    long start=android.os.SystemClock.elapsedRealtime();
+    PublicationDiagnostics.Reading dashboard=null,app=null;
+    String dashboardError="",appError="";
+    try{dashboard=readDashboard();}catch(Exception e){dashboardError=PublicationDiagnostics.readFailure(e);}
+    try{app=readApp();}catch(Exception e){appError=PublicationDiagnostics.readFailure(e);}
+    String d=prefs.getString("diagnosticDashboardExpected",""),a=prefs.getString("diagnosticAppExpected","");
+    return diagnostics().put("readback",new JSONObject().put("source","GITHUB_RAW")
+      .put("checkedAt",new Date().toInstant().toString()).put("durationMs",android.os.SystemClock.elapsedRealtime()-start)
+      .put("relationship",PublicationDiagnostics.relationship(dashboard,app))
+      .put("dashboard",dashboard==null?new JSONObject().put("state",dashboardError):dashboard.json(d))
+      .put("app",app==null?new JSONObject().put("state",appError):app.json(a)));
+  }
 
   PublishController(SecureActivity activity, ExecutorService io) {
     this.activity = activity;
@@ -59,6 +110,17 @@ final class PublishController {
     if (!admin) throw new IllegalArgumentException("Admin only");
     try {
       switch (action) {
+        case "publisherDiagnostics":
+          SecureActivity.respond(reply,id,true,diagnostics().toString());
+          break;
+        case "publisherReadback":
+          if(PublicationGate.busy()||!reading.compareAndSet(false,true))throw new IllegalStateException("Operación en curso");
+          try{io.execute(()->{
+            try{String result=readback().toString();activity.runOnUiThread(()->SecureActivity.respond(reply,id,true,result));}
+            catch(Exception e){activity.runOnUiThread(()->SecureActivity.respond(reply,id,false,"No se pudo verificar la lectura"));}
+            finally{reading.set(false);}
+          });}catch(RuntimeException e){reading.set(false);throw e;}
+          break;
         case "publisherStatus":
           SecureActivity.respond(reply, id, true, status().toString());
           break;
@@ -151,7 +213,7 @@ final class PublishController {
   }
 
   private void begin(JSONObject m, JavaScriptReplyProxy reply, String id) throws Exception {
-    if (PublicationGate.busy()) throw new IllegalStateException("Publicación en curso");
+    if (PublicationGate.busy()||reading.get()) throw new IllegalStateException("Operación en curso");
     JSONObject s = status();
     if (!s.getBoolean("configured")) throw new IllegalStateException("Configure GitHub publisher first");
     String target = m.optString("target", "");
@@ -162,6 +224,8 @@ final class PublishController {
     String ticket = UUID.randomUUID().toString();
     if (!PublicationGate.acquire(ticket)) throw new IllegalStateException("Publicación en curso");
     transfer = ticket; publishTarget = target; expected = size;
+    attemptStarted=System.currentTimeMillis(); attemptClock=android.os.SystemClock.elapsedRealtime();
+    diagnostic(target,PublicationDiagnostics.Stage.TRANSFER,"RUNNING",attemptStarted,attemptClock,size);
     try {
       File dir = new File(activity.getCacheDir(), "publish");
       if (!dir.isDirectory() && !dir.mkdirs()) throw new IOException("Cannot create publish cache");
@@ -189,13 +253,19 @@ final class PublishController {
     final File source = file;
     final String ticket = transfer;
     final String target = publishTarget;
+    final long started=attemptStarted, clock=attemptClock, size=expected;
+    final PublicationDiagnostics.Stage[] stage={PublicationDiagnostics.Stage.BACKUP};
+    final java.util.function.Consumer<PublicationDiagnostics.Stage> progress=next->{
+      stage[0]=next;diagnostic(target,next,"RUNNING",started,clock,size);
+    };
     file = null; transfer = null; publishTarget = null;
     try { new Thread(() -> {
       try {
+        progress.accept(PublicationDiagnostics.Stage.BACKUP);
         File backup = backup(source, target);
         String pendingAt = new Date().toInstant().toString();
         prefs.edit().putString("lastBackup", backup.getName()).putString("pendingBackup", backup.getName()).putString("pendingAt", pendingAt).remove("lastError").apply();
-        JSONObject result = publishBundle(source, target);
+        JSONObject result = publishBundle(source, target,progress);
         result.put("backup", backup.getName());
         SharedPreferences.Editor published = prefs.edit()
           .putString("lastPublishedAt", result.getString("publishedAt"))
@@ -204,19 +274,25 @@ final class PublishController {
           .remove("pendingBackup").remove("pendingAt").remove("lastError");
         if ("app".equals(target) || "both".equals(target)) published.putString("lastAppPublishedAt", result.getString("publishedAt")).putString("lastAppCommit", result.optString("commit"));
         if (!"app".equals(target)) published.putString("lastLivePublishedAt", result.getString("publishedAt")).putString("lastLiveCommit", result.optString("commit"));
+        String revision=PublicationDiagnostics.revision(result.optString("revision"));
+        if(!"app".equals(target))published.putString("diagnosticDashboardExpected",revision);
+        if(!"dashboard".equals(target))published.putString("diagnosticAppExpected",revision);
         published.apply();
+        diagnostic(target,stage[0],PublicationDiagnostics.outcome(stage[0],true),started,clock,size);
         addHistory(result);
         source.delete();
         activity.runOnUiThread(() -> SecureActivity.respond(reply, id, true, result.toString()));
       } catch (Exception e) {
-        prefs.edit().putString("lastError", safeError(e)).apply();
+        diagnostic(target,stage[0],PublicationDiagnostics.outcome(stage[0],false),started,clock,size);
+        prefs.edit().putString("lastError", PublicationDiagnostics.outcome(stage[0],false)+" · "+stage[0]).apply();
         source.delete();
         activity.runOnUiThread(() -> SecureActivity.respond(reply, id, false, safeError(e)));
       } finally { PublicationGate.release(ticket); }
     }, "playershype-publication").start(); } catch (RuntimeException e) { PublicationGate.release(ticket); source.delete(); throw e; }
   }
 
-  private JSONObject publishBundle(File source,String target)throws Exception {
+  private JSONObject publishBundle(File source,String target,java.util.function.Consumer<PublicationDiagnostics.Stage> progress)throws Exception {
+    progress.accept(PublicationDiagnostics.Stage.VALIDATE);
     JSONObject bundle=new JSONObject(new String(readAll(source,MAX),StandardCharsets.UTF_8));
     if(!target.equals(bundle.optString("target")))throw new IOException("Destino de publicación diferente");
     String owner=prefs.getString("owner",""),repo=prefs.getString("repo",""),branch=prefs.getString("branch","main"),token=decryptToken();
@@ -226,14 +302,14 @@ final class PublishController {
     AtomicGitPublisher.Api api=(method,path,body)->{
       HttpsURLConnection c=open(base+path,method,token);
       try{if(body!=null){byte[] data=body.toString().getBytes(StandardCharsets.UTF_8);c.setDoOutput(true);c.setFixedLengthStreamingMode(data.length);try(OutputStream output=c.getOutputStream()){output.write(data);}}
-        int code=c.getResponseCode();String response=readResponse(c,code);if(code<200||code>=300)throw new IOException("GitHub "+code+": "+apiMessage(response));return new JSONObject(response);
+        int code=c.getResponseCode();String response=readResponse(c,code);if(code<200||code>=300)throw new IOException("GitHub HTTP "+code);return new JSONObject(response);
       }finally{c.disconnect();}
     };
     String template;
     try (InputStream in=activity.getAssets().open("sync/dashboard-export.html")) {
       template=new String(readBytes(in,MAX),StandardCharsets.UTF_8);
     }
-    return new AtomicGitPublisher(api,branch,template).publish(bundle).put("publishedAt",new Date().toInstant().toString());
+    return new AtomicGitPublisher(api,branch,template,progress).publish(bundle).put("publishedAt",new Date().toInstant().toString());
   }
 
   private HttpsURLConnection open(String url, String method, String token) throws Exception {
@@ -312,6 +388,7 @@ final class PublishController {
   }
 
   void abort() {
+    if(transfer!=null)diagnostic(publishTarget,PublicationDiagnostics.Stage.TRANSFER,"TRANSFER_ENDED",attemptStarted,attemptClock,expected);
     PublicationGate.release(transfer);
     try { if (out != null) out.close(); } catch (IOException ignored) {}
     if (file != null) file.delete(); out = null; file = null; transfer = null; publishTarget = null; expected = written = 0;
