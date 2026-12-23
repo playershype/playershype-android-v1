@@ -40,6 +40,7 @@ def main():
  (assets/'sync/dashboard-export.html').write_text(exported)
  # Native webviews expose only cached public config and admin-gated publication.
  java=shared/'java/com/playershype/shared/SecureActivity.java'
+ patch(java,'else if(publisher!=null&&publisher.handles(action))publisher.dispatch(m,reply,isAdmin());','else if(publisher!=null&&publisher.handles(action)){Uri page=Uri.parse(view.getUrl());String route=page.getEncodedPath();if(isAdmin()&&page.getEncodedQuery()==null&&("/assets/index.html".equals(route)||"/assets/hypepredict/admin.html".equals(route)))publisher.dispatch(m,reply,true);else respond(reply,m.getString("id"),false,"Ruta de publicación no autorizada");}')
  patch(java,'private PublicFeedStore feed;', 'private volatile FutureTask<PublicFeedStore> feed;')
  patch(java,'if(!isAdmin())try{feed=new PublicFeedStore(this);}catch(Exception e){toast("No se pudo validar la copia de HypePredict");}', 'if(!isAdmin()){feed=new FutureTask<>(()->new PublicFeedStore(this));io.execute(feed);}')
  patch(java,'feed.refresh()', 'feed.get().refresh()')
@@ -157,7 +158,7 @@ def main():
  audit=r/'scripts/v131_static_audit.py';s=audit.read_text().replace('version code 7','version code 8').replace('versionCode 7','versionCode 8').replace('version 1.3.3','version 1.4.0').replace("versionName '1.3.3'","versionName '1.4.0'")
  # Update the one contract that intentionally expands: a bounded public JSON bundle.
  audit.write_text(s)
- security=r/'scripts/security_audit.py';s=security.read_text().replace("checks['publisher bounded to HTML']='Only public HTML may be published' in publisher and '32 * 1024 * 1024' in publisher", "checks['publisher bounded to public HTML or verified dual-route bundle']='Only public HTML or a validated publication bundle may be published' in publisher and '32 * 1024 * 1024' in publisher and 'AtomicGitPublisher' in publisher")
+ security=r/'scripts/security_audit.py';s=security.read_text().replace("checks['publisher bounded to HTML']='Only public HTML may be published' in publisher and '32 * 1024 * 1024' in publisher", "checks['publisher bounded to verified dual-route bundle']='PublicationGate.validateRoute' in publisher and 'PublicationGate.acquire' in publisher and '/contents/' not in publisher and '32 * 1024 * 1024' in publisher and 'AtomicGitPublisher' in publisher")
  security.write_text(s)
  apply_native(r)
  # The native overlay covers the WebView AND native navigation on a fresh user launch.

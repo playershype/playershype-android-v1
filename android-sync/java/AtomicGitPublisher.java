@@ -7,13 +7,16 @@ import java.util.*;
 public final class AtomicGitPublisher {
  public interface Api {JSONObject request(String method,String path,JSONObject body)throws Exception;}
  public static final String DASHBOARD="docs/app/config.json",APP="docs/app/index.html";
- private final Api api;private final String branch;
- public AtomicGitPublisher(Api api,String branch){this.api=api;this.branch=branch;}
+ private final Api api;private final String branch,template;
+ public AtomicGitPublisher(Api api,String branch,String template){this.api=api;this.branch=branch;this.template=template;}
  public JSONObject publish(JSONObject bundle)throws Exception{
   String target=bundle.getString("target");if(!Arrays.asList("both","app","dashboard").contains(target))throw new IOException("Destino inválido");
   String json=bundle.getString("config"),html=bundle.getString("html"),revision=bundle.getString("revision"),baseHash=bundle.getString("baseHash");
-  JSONObject config=PublishedConfig.validate(new JSONObject(json)),embedded=PublishedConfig.decode(html);
-  if(!revision.equals(config.getString("revision"))||!revision.equals(embedded.getString("revision"))||!PublishedConfig.sha256(json.getBytes(StandardCharsets.UTF_8)).equals(bundle.getString("sha256"))||!config.toString().equals(embedded.toString()))throw new IOException("Dashboard y App no contienen la misma revisión");
+  PublicationGate.verifyEnvelope(PublicationGate.verifyTemplate(template,html),revision,bundle.getString("sha256"));
+  JSONObject config=PublishedConfig.validate(new JSONObject(json));
+  PublishedConfig.Snapshot snapshot=PublishedConfig.decodeSnapshot(html);
+  JSONObject embedded=snapshot.config;
+  if(!revision.equals(config.getString("revision"))||!revision.equals(embedded.getString("revision"))||!PublishedConfig.sha256(json.getBytes(StandardCharsets.UTF_8)).equals(bundle.getString("sha256"))||!Arrays.equals(json.getBytes(StandardCharsets.UTF_8),snapshot.json))throw new IOException("Dashboard y App no contienen la misma revisión");
   String head=api.request("GET","/git/ref/heads/"+branch,null).getJSONObject("object").getString("sha");
   String baseTree=api.request("GET","/git/commits/"+head,null).getJSONObject("tree").getString("sha");
   JSONObject tree=api.request("GET","/git/trees/"+baseTree+"?recursive=1",null);if(tree.optBoolean("truncated"))throw new IOException("Árbol de repositorio incompleto");
@@ -25,11 +28,17 @@ public final class AtomicGitPublisher {
   if(!"dashboard".equals(target))add(entries,expected,APP,html);
   String nextTree=api.request("POST","/git/trees",new JSONObject().put("base_tree",baseTree).put("tree",entries)).getString("sha");
   String commit=api.request("POST","/git/commits",new JSONObject().put("message","PlayersHype · "+target+" · "+revision).put("tree",nextTree).put("parents",new JSONArray().put(head))).getString("sha");
-  // A concurrent publisher creates a sibling commit and GitHub rejects this update.
-  api.request("PATCH","/git/refs/heads/"+branch,new JSONObject().put("sha",commit).put("force",false));
   String verifiedTree=api.request("GET","/git/commits/"+commit,null).getJSONObject("tree").getString("sha");
   JSONObject verified=api.request("GET","/git/trees/"+verifiedTree+"?recursive=1",null);if(verified.optBoolean("truncated"))throw new IOException("No se pudo verificar el árbol publicado");
-  for(Map.Entry<String,String> e:expected.entrySet())if(!e.getValue().equals(find(verified.getJSONArray("tree"),e.getKey())))throw new IOException("Commit creado pero su contenido no pudo verificarse. Revisa el historial antes de reintentar.");
+  for(Map.Entry<String,String> e:expected.entrySet())if(!e.getValue().equals(find(verified.getJSONArray("tree"),e.getKey())))throw new IOException("Commit preparado no coincide; no se actualizó la rama.");
+  // Verify immutable contents before attempting the single non-forced ref update.
+  Exception updateFailure=null;
+  try {api.request("PATCH","/git/refs/heads/"+branch,new JSONObject().put("sha",commit).put("force",false));}
+  catch(Exception e){updateFailure=e;}
+  String observed;
+  try {observed=api.request("GET","/git/ref/heads/"+branch,null).getJSONObject("object").getString("sha");}
+  catch(Exception e){throw new IOException("No se pudo confirmar el estado remoto. Revisa el historial antes de reintentar.",e);}
+  if(!commit.equals(observed))throw new IOException("No se confirmó la publicación. Carga la versión remota antes de reintentar.",updateFailure);
   return new JSONObject().put("ok",true).put("verified",true).put("target",target).put("revision",revision).put("commit",commit).put("paths",new JSONArray(expected.keySet()));
  }
  private void add(JSONArray entries,Map<String,String> expected,String path,String content)throws Exception{

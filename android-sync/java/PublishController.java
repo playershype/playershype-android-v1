@@ -40,7 +40,7 @@ final class PublishController {
   private OutputStream out;
   private String transfer;
   private String publishTarget;
-  private String publishMime;
+  
   private long expected, written;
 
   PublishController(SecureActivity activity, ExecutorService io) {
@@ -63,10 +63,12 @@ final class PublishController {
           SecureActivity.respond(reply, id, true, status().toString());
           break;
         case "publisherConfigure":
+          if (PublicationGate.busy()) throw new IllegalStateException("Publicación en curso");
           configure(m);
           SecureActivity.respond(reply, id, true, status().toString());
           break;
         case "publisherClearToken":
+          if (PublicationGate.busy()) throw new IllegalStateException("Publicación en curso");
           prefs.edit().remove("token").apply();
           SecureActivity.respond(reply, id, true, status().toString());
           break;
@@ -86,6 +88,7 @@ final class PublishController {
           finish(m, reply, id);
           break;
         case "publishAbort":
+          require(m);
           abort();
           SecureActivity.respond(reply, id, true, "");
           break;
@@ -93,7 +96,7 @@ final class PublishController {
           throw new IllegalArgumentException("Unknown publisher action");
       }
     } catch (Exception e) {
-      abort();
+      if (("publishChunk".equals(action) || "publishFinish".equals(action)) && transfer != null && transfer.equals(m.optString("transfer"))) abort();
       SecureActivity.respond(reply, id, false, safeError(e));
     }
   }
@@ -132,7 +135,7 @@ final class PublishController {
       .put("configured", !owner.isEmpty() && !repo.isEmpty() && hasToken)
       .put("owner", owner).put("repo", repo).put("branch", branch)
       .put("path", livePath).put("livePath", livePath).put("appPath", appPath).put("liveUrl", liveUrl)
-      .put("dashboardPath", AtomicGitPublisher.DASHBOARD).put("combinedPublishing",true).put("hasToken", hasToken)
+      .put("busy", PublicationGate.busy()).put("dashboardPath", AtomicGitPublisher.DASHBOARD).put("combinedPublishing",true).put("hasToken", hasToken)
       .put("lastPublishedAt", prefs.getString("lastPublishedAt", ""))
       .put("lastCommit", prefs.getString("lastCommit", ""))
       .put("lastLivePublishedAt", prefs.getString("lastLivePublishedAt", ""))
@@ -148,22 +151,25 @@ final class PublishController {
   }
 
   private void begin(JSONObject m, JavaScriptReplyProxy reply, String id) throws Exception {
-    if (out != null) throw new IllegalStateException("Publish in progress");
+    if (PublicationGate.busy()) throw new IllegalStateException("Publicación en curso");
     JSONObject s = status();
     if (!s.getBoolean("configured")) throw new IllegalStateException("Configure GitHub publisher first");
-    publishTarget = cleanTarget(m.optString("target", "live"));
-    expected = m.getLong("size");
-    if (expected <= 0 || expected > MAX) throw new IllegalArgumentException("Publish size limit");
-    String mime = m.optString("mime", "text/html").split(";", 2)[0].trim().toLowerCase(Locale.ROOT);
-    if (!"text/html".equals(mime) && !"application/json".equals(mime)) throw new IllegalArgumentException("Only public HTML or a validated publication bundle may be published");
-    publishMime = mime;
-    transfer = UUID.randomUUID().toString();
-    File dir = new File(activity.getCacheDir(), "publish");
-    if (!dir.isDirectory() && !dir.mkdirs()) throw new IOException("Cannot create publish cache");
-    file = new File(dir, transfer + "-" + publishTarget + "-index.html");
-    out = new FileOutputStream(file);
-    written = 0;
-    SecureActivity.respond(reply, id, true, transfer);
+    String target = m.optString("target", "");
+    String mime = m.optString("mime", "").split(";", 2)[0].trim().toLowerCase(Locale.ROOT);
+    PublicationGate.validateRoute(mime,target);
+    long size = m.getLong("size");
+    if (size <= 0 || size > MAX) throw new IllegalArgumentException("Publish size limit");
+    String ticket = UUID.randomUUID().toString();
+    if (!PublicationGate.acquire(ticket)) throw new IllegalStateException("Publicación en curso");
+    transfer = ticket; publishTarget = target; expected = size;
+    try {
+      File dir = new File(activity.getCacheDir(), "publish");
+      if (!dir.isDirectory() && !dir.mkdirs()) throw new IOException("Cannot create publish cache");
+      file = new File(dir, transfer + "-" + publishTarget + ".json");
+      out = new FileOutputStream(file);
+      written = 0;
+      SecureActivity.respond(reply, id, true, transfer);
+    } catch (Exception e) { abort(); throw e; }
   }
 
   private void chunk(JSONObject m, JavaScriptReplyProxy reply, String id) throws Exception {
@@ -181,16 +187,15 @@ final class PublishController {
     if (written != expected) throw new IllegalArgumentException("Incomplete transfer");
     out.close(); out = null;
     final File source = file;
-    final String mime = publishMime;
-    final String target = publishTarget == null ? "live" : publishTarget;
+    final String ticket = transfer;
+    final String target = publishTarget;
     file = null; transfer = null; publishTarget = null;
-    final String message = sanitizeCommitMessage(m.optString("message", "app".equals(target) ? "Update PlayersHype App" : "Update HypePredict Live"));
-    io.execute(() -> {
+    try { new Thread(() -> {
       try {
         File backup = backup(source, target);
         String pendingAt = new Date().toInstant().toString();
         prefs.edit().putString("lastBackup", backup.getName()).putString("pendingBackup", backup.getName()).putString("pendingAt", pendingAt).remove("lastError").apply();
-        JSONObject result = "application/json".equals(mime) ? publishBundle(source, target) : publish(source, message, target);
+        JSONObject result = publishBundle(source, target);
         result.put("backup", backup.getName());
         SharedPreferences.Editor published = prefs.edit()
           .putString("lastPublishedAt", result.getString("publishedAt"))
@@ -207,8 +212,8 @@ final class PublishController {
         prefs.edit().putString("lastError", safeError(e)).apply();
         source.delete();
         activity.runOnUiThread(() -> SecureActivity.respond(reply, id, false, safeError(e)));
-      }
-    });
+      } finally { PublicationGate.release(ticket); }
+    }, "playershype-publication").start(); } catch (RuntimeException e) { PublicationGate.release(ticket); source.delete(); throw e; }
   }
 
   private JSONObject publishBundle(File source,String target)throws Exception {
@@ -224,39 +229,11 @@ final class PublishController {
         int code=c.getResponseCode();String response=readResponse(c,code);if(code<200||code>=300)throw new IOException("GitHub "+code+": "+apiMessage(response));return new JSONObject(response);
       }finally{c.disconnect();}
     };
-    return new AtomicGitPublisher(api,branch).publish(bundle).put("publishedAt",new Date().toInstant().toString());
-  }
-
-  private JSONObject publish(File source, String message, String target) throws Exception {
-    String owner = prefs.getString("owner", ""), repo = prefs.getString("repo", ""), branch = prefs.getString("branch", "main"), liveUrl = prefs.getString("liveUrl", "");
-    String path = "app".equals(target) ? prefs.getString("appPath", "docs/app/index.html") : prefs.getString("livePath", prefs.getString("path", "docs/index.html"));
-    String token = decryptToken();
-    if (owner.isEmpty() || repo.isEmpty() || token.isEmpty()) throw new IllegalStateException("Publisher not configured");
-    String endpoint = "https://api.github.com/repos/" + enc(owner) + "/" + enc(repo) + "/contents/" + encPath(path);
-    String sha = currentSha(endpoint, branch, token);
-    byte[] bytes = readAll(source, MAX);
-    JSONObject body = new JSONObject().put("message", message).put("content", Base64.encodeToString(bytes, Base64.NO_WRAP)).put("branch", branch);
-    if (sha != null && !sha.isEmpty()) body.put("sha", sha);
-    HttpsURLConnection c = open(endpoint, "PUT", token);
-    c.setDoOutput(true);
-    byte[] payload = body.toString().getBytes(StandardCharsets.UTF_8);
-    c.setFixedLengthStreamingMode(payload.length);
-    try (OutputStream o = c.getOutputStream()) { o.write(payload); }
-    int code = c.getResponseCode();
-    String response = readResponse(c, code);
-    if (code != 200 && code != 201) throw new IOException("GitHub " + code + ": " + apiMessage(response));
-    JSONObject json = new JSONObject(response), commit = json.optJSONObject("commit");
-    String commitSha = commit == null ? "" : commit.optString("sha", "");
-    return new JSONObject().put("ok", true).put("target", target).put("owner", owner).put("repo", repo).put("branch", branch).put("path", path).put("liveUrl", liveUrl).put("commit", commitSha).put("publishedAt", new Date().toInstant().toString());
-  }
-
-  private String currentSha(String endpoint, String branch, String token) throws Exception {
-    HttpsURLConnection c = open(endpoint + "?ref=" + enc(branch), "GET", token);
-    int code = c.getResponseCode();
-    String response = readResponse(c, code);
-    if (code == 404) return null;
-    if (code != 200) throw new IOException("GitHub " + code + ": " + apiMessage(response));
-    return new JSONObject(response).optString("sha", null);
+    String template;
+    try (InputStream in=activity.getAssets().open("sync/dashboard-export.html")) {
+      template=new String(readBytes(in,MAX),StandardCharsets.UTF_8);
+    }
+    return new AtomicGitPublisher(api,branch,template).publish(bundle).put("publishedAt",new Date().toInstant().toString());
   }
 
   private HttpsURLConnection open(String url, String method, String token) throws Exception {
@@ -274,7 +251,7 @@ final class PublishController {
   private File backup(File source, String target) throws Exception {
     File dir = new File(activity.getFilesDir(), "live-backups");
     if (!dir.isDirectory() && !dir.mkdirs()) throw new IOException("Cannot create backup folder");
-    String stamp = new SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(new Date());
+    String stamp = new SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(new Date())+"-"+UUID.randomUUID();
     String extension;try(InputStream in=new FileInputStream(source)){extension=in.read()==123?".json":".html";}
     File dest = new File(dir, "PlayersHype-"+target+"-" + stamp + extension);
     copy(source, dest); pruneBackups(); return dest;
@@ -335,6 +312,7 @@ final class PublishController {
   }
 
   void abort() {
+    PublicationGate.release(transfer);
     try { if (out != null) out.close(); } catch (IOException ignored) {}
     if (file != null) file.delete(); out = null; file = null; transfer = null; publishTarget = null; expected = written = 0;
   }
@@ -356,12 +334,6 @@ final class PublishController {
     return v.replaceAll("[\u200B-\u200D\uFEFF]", "").replaceAll("\s+", "").trim();
   }
 
-  private static String cleanTarget(String v) {
-    v = v == null ? "live" : v.trim().toLowerCase(Locale.ROOT);
-    if (!"live".equals(v) && !"app".equals(v) && !"both".equals(v) && !"dashboard".equals(v)) throw new IllegalArgumentException("Invalid publish target");
-    return v;
-  }
-
   private static String cleanPart(String v, String label) {
     v = v == null ? "" : v.trim();
     if (!v.matches("[A-Za-z0-9_.-]{1,100}")) throw new IllegalArgumentException("Invalid " + label);
@@ -377,21 +349,14 @@ final class PublishController {
     if (!v.matches("[A-Za-z0-9._/-]{1,240}") || v.contains("..") || v.startsWith("/") || !v.toLowerCase(Locale.ROOT).endsWith(".html")) throw new IllegalArgumentException("Invalid HTML path");
     return v;
   }
-  private static String sanitizeCommitMessage(String v) {
-    v = v == null ? "Update HypePredict Live" : v.replaceAll("[\\r\\n\\t]+", " ").trim();
-    if (v.isEmpty()) v = "Update HypePredict Live";
-    return v.length() > 160 ? v.substring(0, 160) : v;
-  }
   private static String enc(String v) throws Exception { return URLEncoder.encode(v, "UTF-8").replace("+", "%20"); }
-  private static String encPath(String path) throws Exception {
-    String[] parts = path.split("/"); StringBuilder b = new StringBuilder();
-    for (String part : parts) { if (b.length() > 0) b.append('/'); b.append(enc(part)); }
-    return b.toString();
+  private static byte[] readAll(File f,int max)throws Exception {
+    try(InputStream in=new FileInputStream(f)){return readBytes(in,max);}
   }
-  private static byte[] readAll(File f, int max) throws Exception {
-    try (InputStream in = new FileInputStream(f); ByteArrayOutputStream out = new ByteArrayOutputStream()) {
-      byte[] buf = new byte[8192]; int n, total = 0;
-      while ((n = in.read(buf)) != -1) { total += n; if (total > max) throw new IOException("File too large"); out.write(buf, 0, n); }
+  private static byte[] readBytes(InputStream in,int max)throws Exception {
+    try(ByteArrayOutputStream out=new ByteArrayOutputStream()){
+      byte[] buf=new byte[8192];int n,total=0;
+      while((n=in.read(buf))!=-1){total+=n;if(total>max)throw new IOException("File too large");out.write(buf,0,n);}
       return out.toByteArray();
     }
   }
