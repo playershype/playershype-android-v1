@@ -54,5 +54,26 @@ class SnapshotWorkspaceRegressionTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "storage contract"):
                 patch_admin_workspace_scope(*paths)
 
+class PublicLineageProjectionTests(unittest.TestCase):
+    def test_only_public_lineage_and_huevazo_added(self):
+        import copy
+        from extend_public_projection import extend_public_projection
+        contract={'fields':{
+            'cards[].event':['track','date','preRaceFrozen'],
+            'cards[].races[].quickHits':['longshot'],
+            'cards[].races[].quickHits.longshot':['horseNumber','horseId'],
+            'cards[].races[].horses[].model':['hypeScore','reliability']}}
+        baseline=copy.deepcopy(contract)
+        self.assertIs(extend_public_projection(contract),contract)
+        fields=contract['fields']
+        self.assertEqual(set(fields['cards[].event'])-set(baseline['fields']['cards[].event']),
+                         {'publicationProfile','engineVersion','sourceHash'})
+        self.assertEqual(fields['cards[].races[].horses[].model'],baseline['fields']['cards[].races[].horses[].model'])
+        self.assertEqual(fields['cards[].races[].quickHits.huevazo'],['horseNumber','horseId'])
+        once=copy.deepcopy(contract)
+        self.assertEqual(extend_public_projection(contract),once)
+        for private in ('rawScore','notes','hypeScoreWeights','promptMaestro','rawSources'):
+            self.assertNotIn(private,fields['cards[].event'])
+
 if __name__ == "__main__":
     unittest.main()

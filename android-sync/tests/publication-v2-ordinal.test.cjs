@@ -41,3 +41,59 @@ console.log('PASS canonical board and 4 independent ordinal roles');
  assert(legacy.hypepredict.analyses['test-track-2026-11-05-r1']);
  console.log('PASS legacy card not silently relabeled');
 }
+{
+ const c=card();c.event.engineVersion='V2.0';c.event.sourceHash='a'.repeat(64);
+ const previous=base();previous.hypepredict.version='V1';previous.hypepredict.latestReport={date:'2026-11-03',rawReport:'Legacy text, untouched'};
+ const before=JSON.stringify(previous),inputBefore=JSON.stringify(c);
+ const merged=PHPublication.mergeCards(previous,[c],[]);
+ const a=merged.hypepredict.analyses['test-track-2026-11-05-r1'];
+ assert.equal(a.engineVersion,'V2.0');assert.equal(a.publicationProfile,c.event.publicationProfile);assert.equal(a.sourceHash,c.event.sourceHash);
+ assert.equal(merged.hypepredict.latestPublished.date,'2026-11-05');
+ assert.equal(merged.hypepredict.latestPublishedByTrack['test-track'].horseCount,5);
+ assert.equal(merged.hypepredict.latestPublishedByTrack['test-track'].engineVersion,'V2.0');
+ assert.equal(merged.hypepredict.latestReport.date,'2026-11-03');
+ assert.equal(merged.hypepredict.latestReportScope,'legacy-import-report-not-latest-published');
+ assert.equal(merged.hypepredict.versionScope,'legacy-config-label-not-race-engine');
+ assert.equal(JSON.stringify(previous),before);assert.equal(JSON.stringify(c),inputBefore);
+ const older=card();older.event.date='2026-10-31';delete older.event.publicationProfile;
+ const again=PHPublication.mergeCards(merged,[older],[]);
+ assert.equal(again.hypepredict.latestPublished.date,'2026-11-05');
+ assert.equal(again.hypepredict.analyses['test-track-2026-10-31-r1'].engineVersion,undefined);
+ assert.equal(JSON.stringify(again.hypepredict.analyses['test-track-2026-11-05-r1']),JSON.stringify(a));
+ console.log('PASS explicit lineage preserved; historical labels unmodified and scoped; backfill cannot move latest backwards');
+}
+{
+ const invalid=card();invalid.races[0].hypeBoard[4]={...invalid.races[0].hypeBoard[3],rank:5};
+ assert.throws(()=>PHPublication.mergeCards(base(),[invalid],[]),/duplicado/);
+ const wrong=card();wrong.races[0].hypeBoard[4]={...wrong.races[0].hypeBoard[4],horseNumber:99};
+ assert.throws(()=>PHPublication.mergeCards(base(),[wrong],[]),/ajeno/);
+ console.log('PASS duplicate and foreign HypeBoard runners rejected');
+}
+{
+ const invalid=card();invalid.event.engineVersion='V1';
+ assert.throws(()=>PHPublication.mergeCards(base(),[invalid],[]),/Perfil y engineVersion/);
+ const missing=card();missing.event.engineVersion='V2.0';delete missing.event.publicationProfile;
+ assert.throws(()=>PHPublication.mergeCards(base(),[missing],[]),/Perfil y engineVersion/);
+ const malformed=card();malformed.event.sourceHash='not-a-hash';
+ assert.throws(()=>PHPublication.mergeCards(base(),[malformed],[]),/Metadato público inválido/);
+ console.log('PASS explicit engine/profile mismatch and invalid hash rejected');
+}
+{
+ const invalid=card();invalid.event.analysisStatus='REVIEW';assert.equal(PHPublication.publicationScope([invalid]).ready.length,0);
+ assert.throws(()=>PHPublication.prepareCards([invalid]),/selladas/);
+ assert.throws(()=>PHPublication.mergeCards(base(),[invalid],[]),/REVIEW/);
+ const tie=card();tie.races[0].decision.officialDecision='EMPATE PENDIENTE';
+ assert.throws(()=>PHPublication.mergeCards(base(),[tie],[]),/REVIEW/);
+ const falseSeal=card();delete falseSeal.event.publicationProfile;falseSeal.event.preRaceFrozen=false;
+ assert.throws(()=>PHPublication.mergeCards(base(),[falseSeal],[]),/preRaceFrozen/);
+ console.log('PASS explicit REVIEW or unresolved tie cannot publish; legacy false seal blocked');
+}
+{
+ const dup=card();dup.races.push(JSON.parse(JSON.stringify(dup.races[0])));
+ assert.throws(()=>PHPublication.mergeCards(base(),[dup],[]),/duplicada/);
+ const both=card();both.event.track='Other Track';
+ const merged=PHPublication.mergeCards(base(),[card(),both],[]);
+ assert.equal(merged.hypepredict.latestPublished.tracks.length,2);
+ assert.equal(merged.hypepredict.latestPublishedByTrack['other-track'].raceCount,1);
+ console.log('PASS duplicate race rejected; simultaneous latest days retain both tracks');
+}

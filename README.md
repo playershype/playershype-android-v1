@@ -9,19 +9,21 @@ Run `python scripts/security_audit.py`, then
 `./gradlew testDebugUnitTest testPreviewUnitTest lintPreview --no-daemon`.
 GitHub Actions performs these checks before `assemblePreview`.
 
-Preview signing uses a temporary QA-only RSA key created in the runner's
-private temporary directory. The key and random passwords are never committed
-or uploaded. The final step removes the key. Each run has a different signing
-identity, so uninstall an older Preview before installing a new run's APK.
-Production signing is not configured.
+Preview builds use the permanent certificate pinned in
+`security/signing-identity.json`. The build must fail if the approved signing
+identity or required credentials are missing or invalid. The private key is
+never committed or uploaded as an artifact.
 
-For a local Preview build, provide PREVIEW_KEYSTORE, PREVIEW_STORE_PASSWORD and
-PREVIEW_KEY_PASSWORD through the environment, using key alias `preview`.
-Never put signing credentials in source files.
+For CI, `scripts/prepare_stable_signing.py` validates the approved identity and
+prepares the private runner signing inputs. Never paste signing material into
+source files, issues, or logs. For a local build, use the approved signing
+identity and verified private environment inputs; do not generate a replacement
+key to bypass a failure.
 
-On Windows, after the verification commands pass, set JAVA_HOME and ANDROID_HOME
-and run `./scripts/build_preview.ps1`. This creates and deletes a temporary QA
-key automatically and writes the APK, SHA-256 and signature evidence to `artifacts/`.
+Previously installed APKs signed with discarded temporary keys may require a
+planned migration with verified local backups. Do not uninstall an existing
+app solely to resolve a signing mismatch without protecting its local data.
+Production distribution remains a separate release gate.
 
 ## Artifacts
 

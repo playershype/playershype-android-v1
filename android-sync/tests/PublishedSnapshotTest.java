@@ -22,4 +22,21 @@ public class PublishedSnapshotTest {
   String json="{\"schemaVersion\":2,\"revision\":\"r1\",\"home\":{},\"tracks\":[],\"raceDays\":{},\"hypepredict\":{}}";
   try{PublishedConfig.decodeSnapshot(html(json,"r1","wrong"));fail("Modified data must be rejected");}catch(java.io.IOException expected){assertTrue(expected.getMessage().contains("Integridad"));}
  }
+ @Test public void strictPublishedBoardMustBeBijectiveAndPreserveLegacy() throws Exception {
+  JSONObject config=new JSONObject("{\"schemaVersion\":2,\"revision\":\"r1\",\"home\":{},\"tracks\":[],\"raceDays\":{},\"hypepredict\":{}}");
+  JSONObject a=new JSONObject().put("publicationProfile","hypepredict-v2-15equal-ordinal-v1").put("engineVersion","V2.0").put("preRaceFrozen",true);
+  JSONArray horses=new JSONArray(),board=new JSONArray();JSONObject quick=new JSONObject();
+  String[] roles={"Select","Contendiente","Tapada","Huevazo","Campo"},keys={"select","rival","sleeper","huevazo"};
+  for(int i=0;i<5;i++){
+   horses.put(new JSONObject().put("programNumber",i+1).put("role",roles[i]).put("hypeScore",9-i));
+   board.put(new JSONObject().put("programNumber",i+1).put("rank",i+1).put("hypeScore",9-i));
+   if(i<4)quick.put(keys[i],new JSONObject().put("programNumber",i+1));
+  }
+  a.put("horses",horses).put("hypeBoard",board).put("quickHits",quick);
+  config.getJSONObject("hypepredict").put("analyses",new JSONObject().put("legacy",new JSONObject()).put("new",a));
+  assertNotNull(PublishedConfig.validate(config));
+  board.getJSONObject(4).put("programNumber",4).put("hypeScore",6);
+  try{PublishedConfig.validate(config);fail("Duplicated board must be rejected");}
+  catch(java.io.IOException expected){assertTrue(expected.getMessage().contains("HypeBoard"));}
+ }
 }
